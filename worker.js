@@ -82,10 +82,11 @@ async function reels(opts){
  const visible=e=>{const r=e.getBoundingClientRect();return r.width&&r.height&&r.bottom>0&&r.top<innerHeight&&r.left<innerWidth&&r.right>0}
  const all=(q,root=document)=>[...root.querySelectorAll(q)].filter(visible)
  const check=()=>{if(stopped||document.hidden||!/^\/reels?(\/|$)/.test(location.pathname))throw Error('Остановлено')}
+ class SkipVideo extends Error{}
  async function wait(fn,message,tries=40){
   for(let i=0;i<tries;i++){check();const x=fn();if(x)return x;await sleep(250)}
   check()
-  if(message)throw Error(message)
+  if(message)throw new SkipVideo(message)
   return null
  }
 
@@ -95,11 +96,11 @@ async function reels(opts){
   const r=v.getBoundingClientRect()
   return (Math.min(innerHeight,r.bottom)-Math.max(0,r.top))*r.width
  }
- function action(root,re){
+ function action(root,re,enabled=false){
   for(const el of all('button,[role=button],svg[aria-label]',root)){
-   if(re.test(el.getAttribute('aria-label')||el.innerText?.trim()||'')){
+   if(re.test(el.getAttribute('aria-label')?.trim()||'')||re.test(el.innerText?.trim()||'')){
     const b=el.closest('button,[role=button]')
-    if(b)return b
+    if(b&&(!enabled||(!b.disabled&&b.getAttribute('aria-disabled')!=='true')))return b
    }
   }
  }
@@ -112,7 +113,7 @@ async function reels(opts){
  }
  const editor=(root=document)=>all('input,textarea,[contenteditable=true]',root).find(e=>/коммент|comment/i.test(e.placeholder||e.getAttribute('aria-label')||''))
  const panel=()=>editor()?.closest('[role=dialog],article')
- const value=e=>(e.value??e.innerText).trim()
+ const value=e=>(e?.value??e?.innerText??'').trim()
  function comments(p){
   const result=[]
   for(const t of all('time',p)){
@@ -129,6 +130,23 @@ async function reels(opts){
  document.body.append(box)
  const limit=opts.forever?Infinity:Number(opts.count)
  const status=t=>box.textContent=count+'/'+(limit===Infinity?'∞':limit)+' · '+t
+ async function next(id,v,src){
+  const changed=()=>{const el=video();return code()&&code()!==id&&el?.videoWidth&&(el!==v||el.currentSrc!==src)}
+  for(let attempt=1;attempt<=3;attempt++){
+   check()
+   if(changed())return true
+   status('Следующий ролик · попытка '+attempt+'/3')
+   if(code()===id&&video()===v){
+    if(value(editor()))throw Error('Есть черновик')
+    let feed=v.parentElement
+    while(feed&&!(feed.scrollHeight>feed.clientHeight+30&&/auto|scroll/.test(getComputedStyle(feed).overflowY)))feed=feed.parentElement
+    if(feed)feed.scrollBy({top:feed.clientHeight,behavior:'smooth'})
+    else action(document,/^(Следующий ролик|Следующее видео|Next reel|Next video)$/i,true)?.click()
+   }
+   if(await wait(changed,null,20))return true
+  }
+  return !!changed()
+ }
  const heartbeat=setInterval(()=>chrome.runtime.sendMessage({active:true}).then(ok=>{if(!ok)stop()}).catch(stop),20000)
  try{
  const history=(await chrome.storage.local.get('history')).history||{}
@@ -136,21 +154,24 @@ async function reels(opts){
   status('Открываю Reels')
   const id=await wait(code,'Откройте ленту Reels с активным роликом')
   const v=await wait(()=>{const el=video();return el?.videoWidth&&el},'Не найден ролик')
-  const root=reel(v),key='/reel/'+id
+  const root=reel(v),key='/reel/'+id,src=v.currentSrc
   const verify=()=>{
    check()
    if(code()!==id||video()!==v)throw Error('Ролик сменился')
   }
   verify()
   if(editor()&&value(editor()))throw Error('Есть черновик')
+  let inserted,openedPanel
+  try{
   if(!history[key]){
    status('Читаю обсуждение')
    if(!editor()){
-    const open=action(root,/^(Комментировать|Комментарии|Comments?)(\s|$)/i)
-    if(!open)throw Error('Не найдена кнопка комментариев. Откройте обсуждение вручную и запустите снова')
-    if(open.getAttribute('aria-disabled')!=='true')open.click()
+    const open=await wait(()=>action(root,/^(Комментировать|Комментарии|Comments?)(\s|$)/i,true),'Комментарии недоступны',16)
+    verify()
+    if(!editor())open.click()
    }
    const p=await wait(panel,null,16)
+   openedPanel=p
    const discussion=p&&await wait(()=>{const list=comments(p);return list.length&&list},null,16)
    verify()
    if(discussion){
@@ -170,8 +191,9 @@ async function reels(opts){
     if(text.length>=12&&text.length<=240&&!/SKIP|https?:|www\.|@|<|\n/i.test(text)&&!Object.values(history).includes(text)&&!discussion.includes(text)){
      for(let sec=Number(opts.delay);sec>0;sec--){verify();status(sec+' с · '+text);await sleep(1000)}
      verify()
-     const initial=editor(p)
-     if(!initial||value(initial))throw Error('Проверьте поле комментария')
+     const initial=await wait(()=>editor(p),'Нет поля комментария',16)
+     verify()
+     if(value(initial))throw Error('Есть черновик')
      initial.click();initial.focus()
      await sleep(350)
      const field=await wait(()=>editor(p),'Не открылся редактор')
@@ -179,16 +201,21 @@ async function reels(opts){
      if(value(field))throw Error('Есть черновик')
      field.focus()
      document.execCommand('insertText',false,text)
+     inserted={field,text}
+     status('Жду кнопку публикации…')
      const submit=await wait(()=>{
-      const b=action(p,/^(Опубликовать|Post)$/i)
-      return b&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'&&b
-     },'Не найдена кнопка публикации',16)
+      verify()
+      const form=field.closest('form')
+      return (form&&action(form,/^(Опубликовать|Post|Отправить|Send)$/i,true))||action(p,/^(Опубликовать|Post)$/i,true)
+     },'Кнопка публикации недоступна',48)
      verify()
-     if(value(field)!==text||!field.isConnected)throw Error('Проверьте текст')
+     if(!field.isConnected||!value(field))throw new SkipVideo('Поле комментария исчезло')
+     if(value(field)!==text)throw Error('Проверьте текст')
      history[key]=text
      await chrome.storage.local.set({history})
      verify()
-     if(!submit.isConnected||value(field)!==text||!p.contains(field))throw Error('Редактор изменился')
+     if(!submit.isConnected||submit.disabled||submit.getAttribute('aria-disabled')==='true'||!p.contains(field))throw new SkipVideo('Кнопка публикации исчезла')
+     if(value(field)!==text)throw Error('Редактор изменился')
      status('Публикую · '+text)
      submit.click()
      await wait(()=>{
@@ -199,26 +226,37 @@ async function reels(opts){
     }
    }else status('Нет доступного обсуждения')
   }
+  }catch(e){
+   if(!(e instanceof SkipVideo))throw e
+   verify()
+   if(inserted){
+    const {field,text}=inserted
+    if(field.isConnected&&openedPanel.contains(field)&&(field.value??field.innerText)===text){
+     if('value' in field)field.setRangeText('',0,field.value.length)
+     else field.textContent=''
+     field.dispatchEvent(new Event('input',{bubbles:true}))
+    }
+   }
+   status(e.message+' · пропускаю')
+   await sleep(900)
+  }
   if(count>=limit)break
   verify()
-  const dialog=panel()
+  const dialog=panel()||(openedPanel?.isConnected?openedPanel:null)
+  if(value(editor()))throw Error('Есть черновик')
   if(dialog?.role==='dialog'||dialog?.getAttribute('role')==='dialog'){
-   if(value(editor(dialog)))throw Error('Есть черновик')
-   const close=action(dialog,/^(Закрыть|Close)$/i)
-   if(!close)throw Error('Не удалось закрыть обсуждение')
-   close.click()
-   await wait(()=>!dialog.isConnected||!visible(dialog),'Панель осталась открыта',10)
+   for(let i=0;i<3&&dialog.isConnected&&visible(dialog);i++){
+    verify()
+    if(value(editor(dialog)))throw Error('Есть черновик')
+    action(dialog,/^(Закрыть|Close)$/i,true)?.click()
+    if(await wait(()=>!dialog.isConnected||!visible(dialog),null,8))break
+   }
+   if(dialog.isConnected&&visible(dialog)){status('Не удалось закрыть обсуждение');await sleep(2500);break}
   }
-  verify()
-  status('Следующий ролик')
-  let feed=v.parentElement
-  while(feed&&!(feed.scrollHeight>feed.clientHeight+30&&/auto|scroll/.test(getComputedStyle(feed).overflowY)))feed=feed.parentElement
-  if(!feed)throw Error('Для перехода к следующему ролику откройте ленту Reels')
-  feed.scrollBy({top:feed.clientHeight,behavior:'smooth'})
-  await wait(()=>code()&&code()!==id&&video()&&video()!==v,'Instagram не переключился на следующий ролик')
+  if(!await next(id,v,src)){status('Лента не переключилась за 3 попытки');await sleep(2500);break}
   await sleep(1200)
  }
  return String(count)
- }catch(e){if(!stopped)alert('Reels — опубликовано '+count+'. '+e.message);return String(count)}
+ }catch(e){if(!stopped&&!document.hidden)alert('Reels — опубликовано '+count+'. '+e.message);return String(count)}
  finally{clearInterval(heartbeat);chrome.runtime.onMessage.removeListener(stop);box.remove()}
 }
